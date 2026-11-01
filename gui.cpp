@@ -73,6 +73,23 @@ void OnHelpAbout();
 void SetModernFont(HWND hWnd);
 std::string BrowseForFolder(HWND hwnd);
 
+// File system paths use the active code page (UTF-8 via the manifest), archive names use UTF-8
+static std::string WideToNarrow(const std::wstring& ws, UINT codePage = CP_ACP) {
+    if (ws.empty()) return "";
+    int len = WideCharToMultiByte(codePage, 0, ws.c_str(), (int)ws.size(), NULL, 0, NULL, NULL);
+    std::string s(len, 0);
+    WideCharToMultiByte(codePage, 0, ws.c_str(), (int)ws.size(), &s[0], len, NULL, NULL);
+    return s;
+}
+
+static std::wstring NarrowToWide(const std::string& s, UINT codePage = CP_UTF8) {
+    if (s.empty()) return L"";
+    int len = MultiByteToWideChar(codePage, 0, s.c_str(), (int)s.size(), NULL, 0);
+    std::wstring ws(len, 0);
+    MultiByteToWideChar(codePage, 0, s.c_str(), (int)s.size(), &ws[0], len);
+    return ws;
+}
+
 
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
@@ -278,7 +295,7 @@ void ProcessFile(const std::wstring& filePath) {
     SetWindowText(hMainWnd, (L"SynoXtract GUI - " + filePath).c_str());
     SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)L"Processing...");
     
-    std::string pathStr = std::string(filePath.begin(), filePath.end());
+    std::string pathStr = WideToNarrow(filePath);
     std::vector<std::string> args = {"synoxtract", "-i", pathStr, "-l"};
     CaptureAndPopulate(args);
 }
@@ -319,9 +336,7 @@ void CaptureAndPopulate(const std::vector<std::string>& args) {
         if (err.empty()) err = "Failed to process file. It may be invalid or corrupted.";
         
         // Convert to wstring for Messagebox
-        int len = MultiByteToWideChar(CP_ACP, 0, err.c_str(), -1, NULL, 0);
-        std::wstring wErr(len, 0);
-        MultiByteToWideChar(CP_ACP, 0, err.c_str(), -1, &wErr[0], len);
+        std::wstring wErr = NarrowToWide(err, CP_ACP);
         
         MessageBox(hMainWnd, wErr.c_str(), L"Error", MB_ICONERROR);
         
@@ -388,7 +403,7 @@ void AddListViewItems(const std::string& output) {
                 std::wstring wDate(date.begin(), date.end());
                 ListView_SetItemText(hListView, idx, 4, (LPWSTR)wDate.c_str());
                 
-                std::wstring wName(name.begin(), name.end());
+                std::wstring wName = NarrowToWide(name);
                 ListView_SetItemText(hListView, idx, 5, (LPWSTR)wName.c_str());
             }
         }
@@ -412,8 +427,8 @@ void ExtractFiles(const std::vector<std::string>& files) {
     
     // Determine dest dir: ./<filename_no_ext>/
     fs::path p(g_currentFile);
-    fs::path destDir = p.stem();
-    std::string destDirStr = destDir.string();
+    fs::path destDir = p.parent_path() / p.stem();
+    std::string destDirStr = WideToNarrow(destDir.wstring());
 
     std::wstring msg = L"Extract to default folder?\n\n" + destDir.wstring() + L"\n\nSelect 'Yes' for default, 'No' to choose location, 'Cancel' to abort.";
     int result = MessageBox(hMainWnd, msg.c_str(), L"Extract to...", MB_YESNOCANCEL | MB_ICONQUESTION);
@@ -430,9 +445,10 @@ void ExtractFiles(const std::vector<std::string>& files) {
             return;
         }
         destDirStr = customPath;
+        destDir = NarrowToWide(customPath, CP_ACP);
     }
 
-    std::string inFileStr = std::string(g_currentFile.begin(), g_currentFile.end());
+    std::string inFileStr = WideToNarrow(g_currentFile);
 
     std::vector<std::string> args = {"synoxtract", "-i", inFileStr, "-d", destDirStr};
     
@@ -482,9 +498,7 @@ void ExtractFiles(const std::vector<std::string>& files) {
         std::string fullErr = "Extraction failed:\n" + capturedErr;
         
         // Convert to wstring
-        int len = MultiByteToWideChar(CP_ACP, 0, fullErr.c_str(), -1, NULL, 0);
-        std::wstring wErr(len, 0);
-        MultiByteToWideChar(CP_ACP, 0, fullErr.c_str(), -1, &wErr[0], len);
+        std::wstring wErr = NarrowToWide(fullErr, CP_ACP);
 
         MessageBox(hMainWnd, wErr.c_str(), L"Error", MB_ICONERROR);
         SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)L"Extraction Failed");
@@ -498,7 +512,7 @@ void OnSelectExtract() {
         wchar_t buf[1024];
         ListView_GetItemText(hListView, iPos, 5, buf, 1024);
         std::wstring ws(buf);
-        selectedFiles.push_back(std::string(ws.begin(), ws.end()));
+        selectedFiles.push_back(WideToNarrow(ws, CP_UTF8));
     }
 
     if (selectedFiles.empty()) {
@@ -521,13 +535,13 @@ void OnFileOpen() {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hMainWnd;
     ofn.lpstrFile = szFile;
-    ofn.nMaxFile = sizeof(szFile);
+    ofn.nMaxFile = MAX_PATH;
     ofn.lpstrFilter = L"Synology Images (*.pat;*.spk)\0*.pat;*.spk\0All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrFileTitle = NULL;
     ofn.nMaxFileTitle = 0;
     ofn.lpstrInitialDir = NULL;
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
 
     if (GetOpenFileName(&ofn) == TRUE) {
         ProcessFile(ofn.lpstrFile);
@@ -606,8 +620,7 @@ std::string BrowseForFolder(HWND hwnd) {
         wchar_t path[MAX_PATH];
         if (SHGetPathFromIDList(pidl, path)) {
             CoTaskMemFree(pidl);
-            std::wstring ws(path);
-            return std::string(ws.begin(), ws.end());
+            return WideToNarrow(path);
         }
         CoTaskMemFree(pidl);
     }

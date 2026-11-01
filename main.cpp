@@ -242,16 +242,21 @@ public:
             throw std::runtime_error("Failed to resolve destination directory: " + std::string(e.what()));
         }
 
+        int failed = 0;
+        int extracted = 0;
+
         std::map<std::string, Entry> entries_to_extract;
         if (!config_.files.empty()) {
             for (const auto& f : config_.files) {
                 if (entries_.count(f)) {
                     entries_to_extract[f] = entries_[f];
+                } else {
+                    logger_.error("File not found in archive: " + f);
+                    ++failed;
                 }
             }
             if (entries_to_extract.empty()) {
-                logger_.info("No matching files found.");
-                return;
+                throw std::runtime_error("No matching files found");
             }
         } else {
             entries_to_extract = entries_;
@@ -259,13 +264,14 @@ public:
 
         for (auto& [name, entry] : entries_to_extract) {
             fs::path rel_path = fs::path(name).relative_path();
-            fs::path filepath = config_.destdir / rel_path;
+            fs::path filepath = dest_root_canonical / rel_path;
             
             fs::path filepath_canonical;
             try {
                 filepath_canonical = fs::weakly_canonical(filepath);
             } catch (const std::exception& e) {
                 logger_.error("Skipping invalid path " + name + ": " + e.what());
+                ++failed;
                 continue;
             }
 
@@ -275,12 +281,14 @@ public:
             if (r_str.back() != '/') r_str += '/';
             if (p_str.length() < r_str.length() && p_str != dest_root_canonical.generic_string()) {
                  logger_.error("Security warning: Path traversal attempt detected. Skipping " + name);
+                 ++failed;
                  continue;
             }
             
             if (p_str != dest_root_canonical.generic_string()) {
                 if (p_str.find(r_str) != 0) {
                     logger_.error("Security warning: Path traversal attempt detected. Skipping " + name + " -> " + p_str);
+                    ++failed;
                     continue;
                 }
             }
@@ -300,14 +308,23 @@ public:
                     data = decrypt_tar_entry(entry.archive_offset, entry.size);
                 }
 
-                std::ofstream outfile(filepath, std::ios::binary);
-                if (outfile) {
-                    outfile.write(reinterpret_cast<const char*>(data.data()), data.size());
-                    logger_.debug("Extracted: " + filepath.string() + " [" + std::to_string(data.size()) + " bytes]");
-                } else {
-                    logger_.error("Failed to write " + filepath.string());
+                if ((long long)data.size() != entry.size) {
+                    logger_.error("Failed to decrypt " + name);
+                    ++failed;
+                    continue;
                 }
+
+                std::ofstream outfile(filepath, std::ios::binary);
+                outfile.write(reinterpret_cast<const char*>(data.data()), data.size());
+                outfile.close();
+                if (!outfile) {
+                    logger_.error("Failed to write " + filepath.string());
+                    ++failed;
+                    continue;
+                }
+                logger_.debug("Extracted: " + filepath.string() + " [" + std::to_string(data.size()) + " bytes]");
             }
+            ++extracted;
             
             try {
                 auto mtime = (std::time_t)entry.header.mtime;
@@ -319,7 +336,10 @@ public:
                 logger_.error("Failed to set mtime for " + name + ": " + e.what());
             }
         }
-        logger_.info("Successfully extracted " + std::to_string(entries_to_extract.size()) + " files");
+        logger_.info("Successfully extracted " + std::to_string(extracted) + " files");
+        if (failed > 0) {
+            throw std::runtime_error(std::to_string(failed) + " file(s) could not be extracted");
+        }
     }
 
 private:
@@ -337,9 +357,17 @@ private:
 
     void read_exact(char* buffer, size_t size, const std::string& desc) {
         archive_.read(buffer, size);
-        if (archive_.gcount() != size) {
+        if (archive_.gcount() != static_cast<std::streamsize>(size)) {
              throw std::runtime_error("Unexpected EOF while reading " + desc);
         }
+    }
+
+    long long remaining_bytes() {
+        const std::streampos pos = archive_.tellg();
+        archive_.seekg(0, std::ios::end);
+        const long long remaining = archive_.tellg() - pos;
+        archive_.seekg(pos);
+        return remaining;
     }
 
     void validate_and_init() {
@@ -407,9 +435,14 @@ private:
         const KeyPair& keys = keyStore_.get_key(keytype);
         archive_.seekg(MSGPACK_HEADER_LENGTH_OFFSET);
 
-        uint32_t header_length;
-        archive_.read((char*)&header_length, 4);
-        
+        uint32_t header_length = 0;
+        read_exact((char*)&header_length, 4, "msgpack header length");
+
+        // The header is not authenticated yet: never allocate more than the file can hold
+        if (header_length > remaining_bytes() - SIGNATURE_LENGTH) {
+            throw std::runtime_error("Invalid msgpack header length");
+        }
+
         msgpack_header_.resize(header_length);
         read_exact((char*)msgpack_header_.data(), header_length, "msgpack header");
 
@@ -489,13 +522,17 @@ private:
             long long size = messageblocks_[i].size;
             Bytes expected_hash = messageblocks_[i].hash;
             
+            if (size < 0 || size > remaining_bytes()) {
+                throw std::runtime_error("Invalid msgpack block size");
+            }
+
             Bytes enc_entry(size);
             read_exact((char*)enc_entry.data(), size, "encrypted entry");
             
             unsigned char hash[crypto_generichash_blake2b_BYTES];
             crypto_generichash_blake2b(hash, sizeof(hash), enc_entry.data(), size, NULL, 0);
                         
-            if (std::memcmp(hash, expected_hash.data(), 32) != 0) {
+            if (expected_hash.size() < sizeof(hash) || std::memcmp(hash, expected_hash.data(), sizeof(hash)) != 0) {
                  throw std::runtime_error("msgpack block hash mismatch");
             }
         }
@@ -601,12 +638,12 @@ private:
         }
 
         TarInfo info;
-        info.name = std::string(header->name);
+        info.name = std::string(header->name, strnlen(header->name, sizeof(header->name)));
         info.size = atol_oct(header->size, 12);
         info.mtime = atol_oct(header->mtime, 12);
-        info.mode = atol_oct(header->mode, 8);
-        info.uid = atol_oct(header->uid, 8);
-        info.gid = atol_oct(header->gid, 8);
+        info.mode = (int)atol_oct(header->mode, 8);
+        info.uid = (int)atol_oct(header->uid, 8);
+        info.gid = (int)atol_oct(header->gid, 8);
 
         entries_[info.name] = {info.size, entry_offset, offset, info, {}};
     }
@@ -677,9 +714,15 @@ private:
 
     std::string format_time(long long mtime) {
         std::time_t t = (std::time_t)mtime;
-        std::tm* tm = std::localtime(&t);
+        std::tm tm{};
+#ifdef _WIN32
+        const bool valid = localtime_s(&tm, &t) == 0;
+#else
+        const bool valid = localtime_r(&t, &tm) != nullptr;
+#endif
+        if (!valid) return "0000-00-00 00:00";
         std::ostringstream oss;
-        oss << std::put_time(tm, "%Y-%m-%d %H:%M");
+        oss << std::put_time(&tm, "%Y-%m-%d %H:%M");
         return oss.str();
     }
 };
@@ -689,7 +732,7 @@ private:
 int main(int argc, char* argv[]) {
     Config config;
 
-    std::cout << "SynoXtract v1.0.0 - pRT" << std::endl;
+    std::cout << "SynoXtract v1.1 - pRT" << std::endl;
     std::cout << "-----------------------" << std::endl;
 
     for (int i = 1; i < argc; ++i) {
@@ -711,7 +754,14 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-d" || arg == "--destdir") {
             if (i + 1 < argc) config.destdir = argv[++i];
         } else if (arg == "-k" || arg == "--keytype") {
-            if (i + 1 < argc) config.keytype = std::stoi(argv[++i]);
+            if (i + 1 < argc) {
+                try {
+                    config.keytype = std::stoi(argv[++i]);
+                } catch (const std::exception&) {
+                    std::cerr << "Error: Invalid keytype: " << argv[i] << std::endl;
+                    return 1;
+                }
+            }
         } else if (arg == "-v" || arg == "--verbose") {
             config.verbose = true;
         } else if (arg == "-l" || arg == "--list") {
